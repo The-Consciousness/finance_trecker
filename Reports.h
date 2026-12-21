@@ -43,6 +43,7 @@ private:
 
     static std::string formatMoney(double val);
     static std::string getFirstUtf8Char(const std::string &str);
+    static std::string escapeHtml(const std::string &str);
     static std::string getDashboardStylesheet();
 
 public:
