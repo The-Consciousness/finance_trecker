@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <iterator>
 #include "Models.h"
 #include "Reports.h"
 #include "FinanceManager.h"
@@ -282,4 +283,86 @@ TEST_F(FinanceManagerTest, PolymorphicReportGeneratorsCreateValidFiles)
     EXPECT_NE(html.find("5 490.00"), std::string::npos);
     EXPECT_NE(html.find("conic-gradient"), std::string::npos);
     EXPECT_NE(html.find("Превышение на 490.00"), std::string::npos);
+}
+
+// Новые тесты: валидация дат, точный фильтр, лимит за несколько месяцев, HTML-экранирование, битый CSV
+
+TEST_F(FinanceManagerTest, ValidatesDatesStrictlyIncludingLeapYears)
+{
+    EXPECT_TRUE(Transaction::isValidDate("29.02.2024"));
+    EXPECT_FALSE(Transaction::isValidDate("29.02.2026"));
+    EXPECT_FALSE(Transaction::isValidDate("31.04.2026"));
+    EXPECT_FALSE(Transaction::isValidDate("13.13.2026"));
+    EXPECT_FALSE(Transaction::isValidDate("привет"));
+    EXPECT_FALSE(manager->addExpense("Тест", 100.0, Category::Other, "99.99.2026"));
+    EXPECT_TRUE(manager->getAllTransactions().empty());
+}
+
+TEST_F(FinanceManagerTest, FilterByMonthMatchesExactMonthYear)
+{
+    manager->addExpense("Январь", 100.0, Category::Other, "02.01.2026");
+    manager->addExpense("Ноябрь", 200.0, Category::Other, "15.11.2026");
+    manager->addExpense("Декабрь", 300.0, Category::Other, "02.12.2026");
+
+    EXPECT_EQ(manager->filterByMonth("01.2026").size(), 1u);
+    EXPECT_EQ(manager->filterByMonth("1.2026").size(), 0u);
+    EXPECT_EQ(manager->filterByMonth("02").size(), 0u);
+    EXPECT_EQ(manager->filterByMonth("2026.12").size(), 1u);
+}
+
+TEST_F(FinanceManagerTest, MultiMonthLimitChecksLatestMonthOnly)
+{
+    manager->addExpense("Шоколадница", 1400.0, Category::FastFood, "15.11.2026");
+    manager->addExpense("Додо", 1600.0, Category::FastFood, "12.12.2026");
+    manager->setLimit(Category::FastFood, 2500.0);
+
+    auto sectors = manager->buildSectors(manager->getAllTransactions());
+    ASSERT_EQ(sectors.size(), 1u);
+    EXPECT_NEAR(sectors[0].amount, 3000.0, 0.01);
+    EXPECT_NEAR(sectors[0].monthSpent, 1600.0, 0.01);
+    EXPECT_EQ(sectors[0].limitMonthLabel, "12.2026");
+
+    HtmlDashboardGenerator htmlGen(tmpHtml);
+    ASSERT_TRUE(htmlGen.generate(
+        manager->calculateSummary(manager->getAllTransactions()),
+        sectors, manager->getAllTransactions(), CategoryRegistry(), "Все время"));
+
+    std::ifstream htmlStream(tmpHtml);
+    std::string html((std::istreambuf_iterator<char>(htmlStream)), std::istreambuf_iterator<char>());
+    EXPECT_NE(html.find("Остаток в 12.2026: 900.00"), std::string::npos);
+    EXPECT_EQ(html.find("Превышение"), std::string::npos);
+}
+
+TEST_F(FinanceManagerTest, HtmlGeneratorEscapesSpecialCharacters)
+{
+    manager->addExpense("<script>alert(1)</script> & \"кофе\"", 300.0, Category::FastFood, "10.12.2026");
+
+    HtmlDashboardGenerator htmlGen(tmpHtml);
+    ASSERT_TRUE(htmlGen.generate(
+        manager->calculateSummary(manager->getAllTransactions()),
+        manager->buildSectors(manager->getAllTransactions()),
+        manager->getAllTransactions(), CategoryRegistry(), "<Тест>"));
+
+    std::ifstream htmlStream(tmpHtml);
+    std::string html((std::istreambuf_iterator<char>(htmlStream)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(html.find("<script>"), std::string::npos);
+    EXPECT_NE(html.find("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;кофе&quot;"), std::string::npos);
+    EXPECT_NE(html.find("&lt;Тест&gt;"), std::string::npos);
+}
+
+TEST_F(FinanceManagerTest, LoadDatabaseSkipsCorruptedRowsAndHandlesCRLF)
+{
+    {
+        std::ofstream out(tmpDb, std::ios::binary);
+        out << "\xEF\xBB\xBFID;Date;Title;CategoryID;Amount\r\n"
+            << "1;10.12.2026;Нормально;0;500.00\r\n"
+            << "2;99.99.2026;Битая дата;0;100.00\r\n"
+            << "3;10.12.2026;Отрицательная;0;-50.00\r\n"
+            << "4;10.12.2026;Плохая категория;99;100.00\r\n";
+    }
+
+    FinanceManager reloaded(tmpDb, tmpLim);
+    ASSERT_TRUE(reloaded.loadDatabase());
+    ASSERT_EQ(reloaded.getAllTransactions().size(), 1u);
+    EXPECT_EQ(reloaded.getAllTransactions()[0].getTitle(), "Нормально");
 }
