@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
-#include <limits>
 #include <cstdlib>
 
 FinanceManager::FinanceManager(const std::string &txFile, const std::string &limFile)
@@ -19,6 +18,8 @@ FinanceManager::FinanceManager(const std::string &txFile, const std::string &lim
 std::string FinanceManager::sanitizeText(std::string s)
 {
     std::replace(s.begin(), s.end(), ';', ',');
+    std::replace(s.begin(), s.end(), '\r', ' ');
+    std::replace(s.begin(), s.end(), '\n', ' ');
     return s;
 }
 
@@ -51,7 +52,7 @@ std::string FinanceManager::toLowerUtf8(const std::string &str)
                 res.push_back(static_cast<char>(0xD1));
                 res.push_back(static_cast<char>(0x91));
             }
-            else // Строчные а-п и прочие двухбайтовые символы с 0xD0
+            else
             {
                 res.push_back(static_cast<char>(c1));
                 res.push_back(static_cast<char>(c2));
@@ -60,7 +61,6 @@ std::string FinanceManager::toLowerUtf8(const std::string &str)
         }
         else if (c1 == 0xD1 && i + 1 < str.size())
         {
-            // Строчные р-я, ё и прочие символы с ведущим байтом 0xD1 копируем парой без изменений
             res.push_back(static_cast<char>(c1));
             res.push_back(static_cast<char>(str[i + 1]));
             ++i;
@@ -71,6 +71,25 @@ std::string FinanceManager::toLowerUtf8(const std::string &str)
         }
     }
     return res;
+}
+
+size_t FinanceManager::utf8CharCount(const std::string &str)
+{
+    size_t count = 0;
+    for (unsigned char c : str)
+    {
+        if ((c & 0xC0) != 0x80)
+            ++count;
+    }
+    return count;
+}
+
+std::string FinanceManager::padUtf8(const std::string &str, size_t targetWidth)
+{
+    size_t len = utf8CharCount(str);
+    if (len >= targetWidth)
+        return str;
+    return str + std::string(targetWidth - len, ' ');
 }
 
 void FinanceManager::seedDemoData()
@@ -113,13 +132,20 @@ bool FinanceManager::loadDatabase()
     if (!db.is_open())
         return false;
 
+    auto stripCR = [](std::string &s)
+    {
+        if (!s.empty() && s.back() == '\r')
+            s.pop_back();
+    };
+
     transactions.clear();
     std::string line;
-    std::getline(db, line);
+    std::getline(db, line); // Пропускаем заголовок (вместе с UTF-8 BOM)
     int maxId = 0;
 
     while (std::getline(db, line))
     {
+        stripCR(line);
         if (line.empty())
             continue;
         std::stringstream ss(line);
@@ -134,9 +160,18 @@ bool FinanceManager::loadDatabase()
             try
             {
                 int id = std::stoi(idStr);
-                Category cat = CategoryRegistry::fromInt(std::stoi(catStr));
+                int catInt = std::stoi(catStr);
                 double amount = std::stod(amountStr);
-                transactions.emplace_back(id, title, amount, cat, date);
+
+                if (id <= 0 || title.empty() || !Transaction::isValidDate(date) ||
+                    !std::isfinite(amount) || amount <= 0.0 ||
+                    catInt < 0 || catInt > static_cast<int>(Category::Other))
+                {
+                    continue;
+                }
+
+                Category cat = CategoryRegistry::fromInt(catInt);
+                transactions.emplace_back(id, sanitizeText(title), amount, cat, date);
                 if (id > maxId)
                     maxId = id;
             }
@@ -156,6 +191,7 @@ bool FinanceManager::loadDatabase()
         std::getline(lim, line);
         while (std::getline(lim, line))
         {
+            stripCR(line);
             if (line.empty())
                 continue;
             std::stringstream ss(line);
@@ -164,7 +200,13 @@ bool FinanceManager::loadDatabase()
             {
                 try
                 {
-                    setLimit(CategoryRegistry::fromInt(std::stoi(catStr)), std::stod(limitStr));
+                    int catInt = std::stoi(catStr);
+                    double limitVal = std::stod(limitStr);
+                    if (catInt >= 0 && catInt <= static_cast<int>(Category::Other) &&
+                        std::isfinite(limitVal) && limitVal > 0.0)
+                    {
+                        setLimit(CategoryRegistry::fromInt(catInt), limitVal);
+                    }
                 }
                 catch (...)
                 {
@@ -182,7 +224,7 @@ bool FinanceManager::saveDatabase() const
     std::ofstream db(dbFile);
     if (!db.is_open())
         return false;
-
+    db << "\xEF\xBB\xBF";
     db << "ID;Date;Title;CategoryID;Amount\n";
     for (const auto &tx : transactions)
     {
@@ -191,32 +233,34 @@ bool FinanceManager::saveDatabase() const
            << std::fixed << std::setprecision(2) << tx.getAmount() << "\n";
     }
     db.close();
+    bool dbOk = !db.fail();
 
     std::ofstream lim(limitsFile);
-    if (lim.is_open())
+    if (!lim.is_open())
+        return false;
+    lim << "CategoryID;Limit\n";
+    for (const auto &pair : categoryLimits)
     {
-        lim << "CategoryID;Limit\n";
-        for (const auto &pair : categoryLimits)
-        {
-            lim << static_cast<int>(pair.first) << ";"
-                << std::fixed << std::setprecision(2) << pair.second << "\n";
-        }
-        lim.close();
+        lim << static_cast<int>(pair.first) << ";"
+            << std::fixed << std::setprecision(2) << pair.second << "\n";
     }
-    return true;
+    lim.close();
+    bool limOk = !lim.fail();
+
+    return dbOk && limOk;
 }
 
 bool FinanceManager::addExpense(const std::string &title, double amount, Category cat, const std::string &date)
 {
-    if (amount <= 0.0 || title.empty() || date.empty())
+    if (!std::isfinite(amount) || amount <= 0.0 || title.empty() || !Transaction::isValidDate(date))
         return false;
-    transactions.emplace_back(nextId++, sanitizeText(title), amount, cat, sanitizeText(date));
+    transactions.emplace_back(nextId++, sanitizeText(title), amount, cat, date);
     return true;
 }
 
 bool FinanceManager::editExpense(int id, const std::string &newTitle, double newAmount, Category newCat, const std::string &newDate)
 {
-    if (newAmount <= 0.0 || newTitle.empty() || newDate.empty())
+    if (!std::isfinite(newAmount) || newAmount <= 0.0 || newTitle.empty() || !Transaction::isValidDate(newDate))
         return false;
     for (auto &tx : transactions)
     {
@@ -225,7 +269,7 @@ bool FinanceManager::editExpense(int id, const std::string &newTitle, double new
             tx.setTitle(sanitizeText(newTitle));
             tx.setAmount(newAmount);
             tx.setCategory(newCat);
-            tx.setDate(sanitizeText(newDate));
+            tx.setDate(newDate);
             return true;
         }
     }
@@ -257,7 +301,7 @@ const Transaction *FinanceManager::findById(int id) const
 
 void FinanceManager::setLimit(Category cat, double limit)
 {
-    if (limit <= 0.0)
+    if (!std::isfinite(limit) || limit <= 0.0)
         categoryLimits.erase(cat);
     else
         categoryLimits[cat] = limit;
@@ -343,9 +387,22 @@ std::vector<ChartSector> FinanceManager::buildSectors(const std::vector<Transact
         return sectors;
 
     std::map<Category, double> catTotals;
+    std::map<std::string, std::map<Category, double>> monthlyCatTotals;
+
     for (const auto &tx : list)
     {
         catTotals[tx.getCategory()] += tx.getAmount();
+        monthlyCatTotals[tx.getYearMonthKey()][tx.getCategory()] += tx.getAmount();
+    }
+
+    bool isMultiMonth = (monthlyCatTotals.size() > 1);
+    std::string latestLabel;
+    if (isMultiMonth)
+    {
+        const std::string &latestYm = monthlyCatTotals.rbegin()->first;
+        latestLabel = (latestYm.size() == 7 && latestYm[4] == '.')
+                          ? (latestYm.substr(5, 2) + "." + latestYm.substr(0, 4))
+                          : latestYm;
     }
 
     std::vector<std::pair<Category, double>> sortedCats(catTotals.begin(), catTotals.end());
@@ -359,7 +416,14 @@ std::vector<ChartSector> FinanceManager::buildSectors(const std::vector<Transact
     {
         double percent = std::round((pair.second / total) * 1000.0) / 10.0;
         CategoryInfo info = registry.getInfo(pair.first);
-        sectors.push_back({info.name, pair.second, percent, getLimit(pair.first), info.colorHex});
+        double monthSpent = pair.second;
+        if (isMultiMonth)
+        {
+            const auto &latestMap = monthlyCatTotals.rbegin()->second;
+            auto it = latestMap.find(pair.first);
+            monthSpent = (it != latestMap.end()) ? it->second : 0.0;
+        }
+        sectors.push_back({info.name, pair.second, percent, getLimit(pair.first), info.colorHex, monthSpent, latestLabel});
     }
     return sectors;
 }
@@ -368,11 +432,16 @@ std::vector<Transaction> FinanceManager::filterByMonth(const std::string &monthY
 {
     if (monthYear.empty())
         return transactions;
+
     std::vector<Transaction> result;
     for (const auto &tx : transactions)
     {
-        if (tx.getDate().find(monthYear) != std::string::npos)
-            result.push_back(tx);
+        const std::string &d = tx.getDate();
+        if (d.size() == 10 && d[2] == '.' && d[5] == '.')
+        {
+            if (d.substr(3, 7) == monthYear || tx.getYearMonthKey() == monthYear)
+                result.push_back(tx);
+        }
     }
     return result;
 }
@@ -471,17 +540,19 @@ void FinanceManager::printConsoleDashboard(const std::vector<Transaction> &list,
         std::string bar(barLength, '#');
         std::string empty(20 - barLength, '.');
 
-        std::cout << std::left << std::setw(21) << s.categoryName
+        std::cout << padUtf8(s.categoryName, 20)
                   << " [" << bar << empty << "] "
                   << std::right << std::setw(5) << std::fixed << std::setprecision(1) << s.percent << "%  "
                   << std::setw(9) << std::setprecision(2) << s.amount << " руб.";
 
         if (s.limit > 0)
         {
-            if (s.amount > s.limit)
-                std::cout << "  [!] Превышен лимит (" << s.limit << " руб.)";
+            double checkAmount = s.limitMonthLabel.empty() ? s.amount : s.monthSpent;
+            std::string suffix = s.limitMonthLabel.empty() ? "" : (" за " + s.limitMonthLabel);
+            if (checkAmount > s.limit)
+                std::cout << "  [!] Превышен лимит" << suffix << " (" << checkAmount << " / " << s.limit << " руб.)";
             else
-                std::cout << "  [Лимит: " << s.limit << " руб.]";
+                std::cout << "  [Лимит" << suffix << ": " << checkAmount << " / " << s.limit << " руб.]";
         }
         std::cout << "\n";
     }
@@ -492,43 +563,52 @@ void FinanceManager::printConsoleDashboard(const std::vector<Transaction> &list,
         CategoryInfo info = registry.getInfo(it->getCategory());
         std::cout << " #" << std::left << std::setw(3) << it->getId()
                   << " | " << std::setw(10) << it->getDate()
-                  << " | " << std::setw(23) << it->getTitle()
-                  << " | " << std::setw(20) << info.name
+                  << " | " << padUtf8(it->getTitle(), 24)
+                  << " | " << padUtf8(info.name, 20)
                   << " | -" << std::right << std::setw(9) << std::fixed << std::setprecision(2) << it->getAmount() << " руб.\n";
     }
 }
 
 int FinanceManager::readInt(const std::string &prompt)
 {
-    int val;
     while (true)
     {
         std::cout << prompt;
-        if (std::cin >> val)
-        {
-            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        std::string line;
+        if (!std::getline(std::cin, line))
+            return 0;
+
+        std::stringstream ss(line);
+        int val = 0;
+        char extra = '\0';
+        if ((ss >> val) && !(ss >> extra))
             return val;
-        }
-        std::cin.clear();
-        std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+
         std::cout << "[Ошибка] Введите целое число.\n";
     }
 }
 
-double FinanceManager::readDouble(const std::string &prompt)
+double FinanceManager::readDouble(const std::string &prompt, bool allowZero)
 {
-    double val;
     while (true)
     {
         std::cout << prompt;
-        if (std::cin >> val && val >= 0.0)
-        {
-            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+        std::string line;
+        if (!std::getline(std::cin, line))
+            return allowZero ? 0.0 : -1.0;
+
+        std::stringstream ss(line);
+        double val = 0.0;
+        char extra = '\0';
+        bool validFormat = (ss >> val) && !(ss >> extra) && std::isfinite(val);
+        bool validRange = allowZero ? (val >= 0.0) : (val > 0.0);
+
+        if (validFormat && validRange)
             return val;
-        }
-        std::cin.clear();
-        std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-        std::cout << "[Ошибка] Введите положительное число.\n";
+
+        std::cout << (allowZero
+                          ? "[Ошибка] Введите неотрицательное число.\n"
+                          : "[Ошибка] Введите положительное число больше 0.\n");
     }
 }
 
@@ -589,17 +669,17 @@ void FinanceManager::run()
     {
         seedDemoData();
     }
-    exportAllReports(transactions, "Все время");
+    exportAllReports(getSortedTransactions(1), "Все время");
 
     while (true)
     {
         printMenu();
         int choice = readInt("Ваш выбор: ");
 
-        if (choice == 0)
+        if (choice == 0 || std::cin.eof())
         {
             saveDatabase();
-            exportAllReports(transactions, "Все время");
+            exportAllReports(getSortedTransactions(1), "Все время");
             std::cout << "\n[OK] Данные сохранены.\n";
             break;
         }
@@ -610,7 +690,11 @@ void FinanceManager::run()
         else if (choice == 2)
         {
             std::string title = readLine("Название операции (например, Магнит): ");
-            double amount = readDouble("Сумма в рублях: ");
+            if (std::cin.eof())
+                break;
+            double amount = readDouble("Сумма в рублях: ", false);
+            if (std::cin.eof())
+                break;
             Category cat = chooseCategory();
             std::string date = readLine("Дата (ДД.ММ.ГГГГ, например 15.12.2026): ");
 
@@ -622,12 +706,12 @@ void FinanceManager::run()
             }
             else
             {
-                std::cout << "[Ошибка] Проверьте заполнение полей.\n";
+                std::cout << "[Ошибка] Проверьте заполнение полей (дата должна быть в формате ДД.ММ.ГГГГ).\n";
             }
         }
         else if (choice == 3)
         {
-            printConsoleDashboard(transactions, "Все время");
+            printConsoleDashboard(getSortedTransactions(1), "Все время");
             int id = readInt("Введите ID операции для редактирования: ");
             if (findById(id) == nullptr)
             {
@@ -635,7 +719,9 @@ void FinanceManager::run()
                 continue;
             }
             std::string newTitle = readLine("Новое название: ");
-            double newAmount = readDouble("Новая сумма в рублях: ");
+            double newAmount = readDouble("Новая сумма в рублях: ", false);
+            if (std::cin.eof())
+                break;
             Category newCat = chooseCategory();
             std::string newDate = readLine("Новая дата (ДД.ММ.ГГГГ): ");
 
@@ -647,12 +733,12 @@ void FinanceManager::run()
             }
             else
             {
-                std::cout << "[Ошибка] Некорректные данные.\n";
+                std::cout << "[Ошибка] Некорректные данные (проверьте дату в формате ДД.ММ.ГГГГ).\n";
             }
         }
         else if (choice == 4)
         {
-            printConsoleDashboard(transactions, "Все время");
+            printConsoleDashboard(getSortedTransactions(1), "Все время");
             int id = readInt("Введите ID для удаления: ");
             if (removeExpenseById(id))
             {
@@ -675,9 +761,7 @@ void FinanceManager::run()
             if (sub == 1)
             {
                 std::string m = readLine("Введите месяц и год (например, 11.2026 или 12.2026): ");
-                auto filtered = filterByMonth(m);
-                printConsoleDashboard(filtered, "Месяц: " + m);
-                exportAllReports(filtered, "Месяц " + m);
+                printConsoleDashboard(filterByMonth(m), "Месяц: " + m);
             }
             else if (sub == 2)
             {
@@ -691,14 +775,13 @@ void FinanceManager::run()
             }
             else if (sub == 4)
             {
-                auto sorted = getSortedTransactions(2);
-                printConsoleDashboard(sorted, "Сортировка по сумме");
+                printConsoleDashboard(getSortedTransactions(2), "Сортировка по сумме");
             }
         }
         else if (choice == 6)
         {
             Category cat = chooseCategory();
-            double limit = readDouble("Месячный лимит в рублях (0 - отключить): ");
+            double limit = readDouble("Месячный лимит в рублях (0 - отключить): ", true);
             setLimit(cat, limit);
             saveDatabase();
             exportAllReports(getSortedTransactions(1), "Все время");
@@ -728,7 +811,16 @@ void FinanceManager::run()
                 std::cout << "  - " << gen->getOutputFilename() << "\n";
             }
 #ifdef _WIN32
-            std::system("start dashboard.html");
+            for (const auto &gen : reportGenerators)
+            {
+                const std::string fname = gen->getOutputFilename();
+                if (fname.size() >= 5 && fname.substr(fname.size() - 5) == ".html")
+                {
+                    std::string cmd = "start \"\" \"" + fname + "\"";
+                    std::system(cmd.c_str());
+                    break;
+                }
+            }
 #endif
         }
         else
