@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#include <algorithm>
 
 ExcelReportGenerator::ExcelReportGenerator(const std::string &outputFilename)
     : filename(outputFilename) {}
@@ -32,7 +33,7 @@ bool ExcelReportGenerator::generate(
              << ";" << info.colorHex << "\n";
     }
     file.close();
-    return true;
+    return !file.fail();
 }
 
 std::string ExcelReportGenerator::getOutputFilename() const
@@ -42,6 +43,37 @@ std::string ExcelReportGenerator::getOutputFilename() const
 
 HtmlDashboardGenerator::HtmlDashboardGenerator(const std::string &outputFilename)
     : filename(outputFilename) {}
+
+std::string HtmlDashboardGenerator::escapeHtml(const std::string &str)
+{
+    std::string out;
+    out.reserve(str.size());
+    for (char c : str)
+    {
+        switch (c)
+        {
+        case '&':
+            out += "&amp;";
+            break;
+        case '<':
+            out += "&lt;";
+            break;
+        case '>':
+            out += "&gt;";
+            break;
+        case '"':
+            out += "&quot;";
+            break;
+        case '\'':
+            out += "&#39;";
+            break;
+        default:
+            out.push_back(c);
+            break;
+        }
+    }
+    return out;
+}
 
 std::string HtmlDashboardGenerator::getFirstUtf8Char(const std::string &str)
 {
@@ -71,21 +103,23 @@ std::string HtmlDashboardGenerator::formatMoney(double val)
     std::string fracPart = (dotPos == std::string::npos) ? "" : raw.substr(dotPos);
 
     std::string formattedInt;
+    formattedInt.reserve(intPart.size() + intPart.size() / 3);
     int count = 0;
     for (int i = static_cast<int>(intPart.size()) - 1; i >= 0; --i)
     {
         if (intPart[i] == '-')
         {
-            formattedInt.insert(formattedInt.begin(), '-');
+            formattedInt.push_back('-');
             break;
         }
         if (count > 0 && count % 3 == 0)
         {
-            formattedInt.insert(formattedInt.begin(), ' ');
+            formattedInt.push_back(' ');
         }
-        formattedInt.insert(formattedInt.begin(), intPart[i]);
+        formattedInt.push_back(intPart[i]);
         ++count;
     }
+    std::reverse(formattedInt.begin(), formattedInt.end());
     return formattedInt + fracPart;
 }
 
@@ -129,7 +163,7 @@ std::string HtmlDashboardGenerator::getDashboardStylesheet()
         .cat-top { display: flex; justify-content: space-between; align-items: center; font-size: 15px; }
         .limit-bar-bg { height: 6px; background: #ECEEF2; border-radius: 4px; margin-top: 8px; overflow: hidden; }
         .limit-bar-fill { height: 100%; border-radius: 4px; }
-        .limit-text { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; }
+        .limit-text { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
         .over-limit { color: var(--danger); font-weight: 600; }
         .tx-item { display: flex; justify-content: space-between; align-items: center; padding: 13px 0; border-bottom: 1px solid #F0F2F5; }
         .tx-item:last-child { border-bottom: none; }
@@ -153,8 +187,11 @@ bool HtmlDashboardGenerator::generate(
     if (!uiFile.is_open())
         return false;
 
+    const std::string safePeriod = escapeHtml(periodLabel);
+    const bool hasData = !sectors.empty() && summary.totalSpent > 0.0;
+
     std::ostringstream gradient;
-    if (sectors.empty() || summary.totalSpent <= 0.0)
+    if (!hasData)
     {
         gradient << "conic-gradient(#E2E5E9 0% 100%)";
     }
@@ -164,12 +201,15 @@ bool HtmlDashboardGenerator::generate(
         double currentPercent = 0.0;
         for (size_t i = 0; i < sectors.size(); ++i)
         {
-            double nextPercent = (i == sectors.size() - 1) ? 100.0 : (currentPercent + sectors[i].percent);
+            double startPercent = (currentPercent > 100.0) ? 100.0 : currentPercent;
+            double nextPercent = (i == sectors.size() - 1) ? 100.0 : (startPercent + sectors[i].percent);
             if (nextPercent > 100.0)
                 nextPercent = 100.0;
+            if (nextPercent < startPercent)
+                nextPercent = startPercent;
 
             gradient << sectors[i].colorHex << " "
-                     << std::fixed << std::setprecision(1) << currentPercent << "% "
+                     << std::fixed << std::setprecision(1) << startPercent << "% "
                      << nextPercent << "%";
             if (i < sectors.size() - 1)
                 gradient << ", ";
@@ -185,11 +225,11 @@ bool HtmlDashboardGenerator::generate(
 
     uiFile << "<header>\n"
            << "  <div class='logo'><span class='badge'>₽</span> Финансовая аналитика</div>\n"
-           << "  <div style='color:#9299A2; font-size:14px;'>Период: " << periodLabel << "</div>\n"
+           << "  <div style='color:#9299A2; font-size:14px;'>Период: " << safePeriod << "</div>\n"
            << "</header>\n<div class='container'>\n<div>\n";
 
     uiFile << "  <div class='card'>\n"
-           << "    <div class='total-label'>Общие расходы (" << periodLabel << ")</div>\n"
+           << "    <div class='total-label'>Общие расходы (" << safePeriod << ")</div>\n"
            << "    <div class='total-row'>\n"
            << "      <div class='total-amount'>" << formatMoney(summary.totalSpent) << " ₽</div>\n";
 
@@ -198,25 +238,25 @@ bool HtmlDashboardGenerator::generate(
         bool up = (summary.monthDeltaPercent >= 0);
         uiFile << "      <div class='delta-badge " << (up ? "delta-up" : "delta-down") << "'>"
                << (up ? "▲ +" : "▼ ") << std::fixed << std::setprecision(1) << summary.monthDeltaPercent
-               << "% (" << summary.currMonthLabel << " к " << summary.prevMonthLabel << ")</div>\n";
+               << "% (" << escapeHtml(summary.currMonthLabel) << " к " << escapeHtml(summary.prevMonthLabel) << ")</div>\n";
     }
 
     uiFile << "    </div>\n"
            << "    <div class='kpi-grid'>\n"
            << "      <div class='kpi-box'><div class='kpi-title'>Средний чек</div><div class='kpi-val'>" << formatMoney(summary.averageCheck) << " ₽</div></div>\n"
            << "      <div class='kpi-box'><div class='kpi-title'>Медиана</div><div class='kpi-val'>" << formatMoney(summary.medianCheck) << " ₽</div></div>\n"
-           << "      <div class='kpi-box'><div class='kpi-title'>Макс. трата</div><div class='kpi-val'>" << formatMoney(summary.maxAmount) << " ₽</div><div class='kpi-sub'>" << summary.maxTitle << "</div></div>\n"
+           << "      <div class='kpi-box'><div class='kpi-title'>Макс. трата</div><div class='kpi-val'>" << formatMoney(summary.maxAmount) << " ₽</div><div class='kpi-sub'>" << escapeHtml(summary.maxTitle) << "</div></div>\n"
            << "    </div>\n";
 
     uiFile << "    <div class='chart-wrap'>\n"
            << "      <div class='donut' style='background: " << gradient.str() << ";'>\n"
-           << "        <div class='donut-inner'><span>Траты</span><b>100%</b></div>\n"
+           << "        <div class='donut-inner'><span>" << (hasData ? "Траты" : "Нет трат") << "</span><b>" << (hasData ? "100%" : "0%") << "</b></div>\n"
            << "      </div>\n<div class='tags'>\n";
 
     for (const auto &s : sectors)
     {
         uiFile << "        <div class='tag'><span class='dot' style='background:" << s.colorHex << "'></span>"
-               << s.categoryName << " (" << std::fixed << std::setprecision(1) << s.percent << "%)</div>\n";
+               << escapeHtml(s.categoryName) << " (" << std::fixed << std::setprecision(1) << s.percent << "%)</div>\n";
     }
     uiFile << "      </div>\n</div>\n</div>\n";
 
@@ -227,26 +267,32 @@ bool HtmlDashboardGenerator::generate(
     for (const auto &s : sectors)
     {
         uiFile << "    <div class='cat-row'>\n<div class='cat-top'>\n"
-               << "      <div><span class='dot' style='background:" << s.colorHex << "; margin-right:8px;'></span><b>" << s.categoryName << "</b></div>\n"
+               << "      <div><span class='dot' style='background:" << s.colorHex << "; margin-right:8px;'></span><b>" << escapeHtml(s.categoryName) << "</b></div>\n"
                << "      <div><b>" << formatMoney(s.amount) << " ₽</b> <span style='color:#9299A2'>(" << std::fixed << std::setprecision(1) << s.percent << "%)</span></div>\n"
                << "    </div>\n";
 
         if (s.limit > 0)
         {
-            double ratio = (s.amount / s.limit) * 100.0;
+            double checkAmount = s.limitMonthLabel.empty() ? s.amount : s.monthSpent;
+            double ratio = (checkAmount / s.limit) * 100.0;
             double barWidth = (ratio > 100.0) ? 100.0 : ratio;
-            bool exceeded = (s.amount > s.limit);
+            bool exceeded = (checkAmount > s.limit);
             std::string barColor = exceeded ? "#F5222D" : s.colorHex;
+            std::string safeMonth = escapeHtml(s.limitMonthLabel);
+            std::string monthSuffix = safeMonth.empty() ? "" : (" в " + safeMonth);
+            std::string limitTitle = safeMonth.empty()
+                                         ? ("Лимит: " + formatMoney(s.limit) + " ₽")
+                                         : ("Лимит за " + safeMonth + ": " + formatMoney(checkAmount) + " / " + formatMoney(s.limit) + " ₽");
 
-            uiFile << "    <div class='limit-bar-bg'><div class='limit-bar-fill' style='width:" << barWidth << "%; background:" << barColor << ";'></div></div>\n"
-                   << "    <div class='limit-text'><span>Лимит: " << formatMoney(s.limit) << " ₽</span>\n";
+            uiFile << "    <div class='limit-bar-bg'><div class='limit-bar-fill' style='width:" << std::fixed << std::setprecision(1) << barWidth << "%; background:" << barColor << ";'></div></div>\n"
+                   << "    <div class='limit-text'><span>" << limitTitle << "</span>\n";
             if (exceeded)
             {
-                uiFile << "      <span class='over-limit'>Превышение на " << formatMoney(s.amount - s.limit) << " ₽!</span>\n";
+                uiFile << "      <span class='over-limit'>Превышение" << monthSuffix << " на " << formatMoney(checkAmount - s.limit) << " ₽!</span>\n";
             }
             else
             {
-                uiFile << "      <span style='color:#00B92D;'>Остаток: " << formatMoney(s.limit - s.amount) << " ₽</span>\n";
+                uiFile << "      <span style='color:#00B92D;'>Остаток" << monthSuffix << ": " << formatMoney(s.limit - checkAmount) << " ₽</span>\n";
             }
             uiFile << "    </div>\n";
         }
@@ -261,16 +307,16 @@ bool HtmlDashboardGenerator::generate(
     for (auto it = transactions.rbegin(); it != transactions.rend(); ++it)
     {
         CategoryInfo info = registry.getInfo(it->getCategory());
-        std::string firstLetter = getFirstUtf8Char(info.name);
+        std::string firstLetter = escapeHtml(getFirstUtf8Char(info.name));
         uiFile << "  <div class='tx-item'>\n<div class='tx-left'>\n"
                << "    <div class='tx-icon' style='background:" << info.colorHex << ";'>" << firstLetter << "</div>\n"
-               << "    <div><div class='tx-title'>" << it->getTitle() << "</div>\n"
-               << "    <div class='tx-meta'>" << info.name << " • " << it->getDate() << " • ID #" << it->getId() << "</div></div>\n"
+               << "    <div><div class='tx-title'>" << escapeHtml(it->getTitle()) << "</div>\n"
+               << "    <div class='tx-meta'>" << escapeHtml(info.name) << " • " << escapeHtml(it->getDate()) << " • ID #" << it->getId() << "</div></div>\n"
                << "  </div>\n<div class='tx-amount'>− " << formatMoney(it->getAmount()) << " ₽</div>\n</div>\n";
     }
     uiFile << "</div>\n</div>\n</div>\n</body></html>";
     uiFile.close();
-    return true;
+    return !uiFile.fail();
 }
 
 std::string HtmlDashboardGenerator::getOutputFilename() const
