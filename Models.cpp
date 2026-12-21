@@ -1,4 +1,5 @@
 #include "Models.h"
+#include <cctype>
 
 CategoryRegistry::CategoryRegistry()
 {
@@ -23,7 +24,7 @@ CategoryInfo CategoryRegistry::getInfo(Category cat) const
 
 Category CategoryRegistry::fromInt(int value)
 {
-    if (value < 0 || value > 8)
+    if (value < 0 || value > static_cast<int>(Category::Other))
         return Category::Other;
     return static_cast<Category>(value);
 }
@@ -56,8 +57,37 @@ void Transaction::setCategory(Category newCategory)
 
 void Transaction::setDate(const std::string &newDate)
 {
-    if (!newDate.empty())
+    if (isValidDate(newDate))
         date = newDate;
+}
+
+bool Transaction::isValidDate(const std::string &date)
+{
+    if (date.size() != 10 || date[2] != '.' || date[5] != '.')
+        return false;
+
+    for (size_t i = 0; i < 10; ++i)
+    {
+        if (i == 2 || i == 5)
+            continue;
+        if (!std::isdigit(static_cast<unsigned char>(date[i])))
+            return false;
+    }
+
+    int day = std::stoi(date.substr(0, 2));
+    int month = std::stoi(date.substr(3, 2));
+    int year = std::stoi(date.substr(6, 4));
+
+    if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1)
+        return false;
+
+    static const int daysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maxDay = daysInMonth[month - 1];
+    bool isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    if (month == 2 && isLeap)
+        maxDay = 29;
+
+    return day <= maxDay;
 }
 
 std::string Transaction::getYearMonthKey() const
