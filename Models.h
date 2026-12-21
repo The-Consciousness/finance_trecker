@@ -28,6 +28,8 @@ struct ChartSector
     double percent;
     double limit;
     std::string colorHex;
+    double monthSpent = 0.0;
+    std::string limitMonthLabel = "";
 };
 
 struct AnalyticsSummary
@@ -79,6 +81,7 @@ public:
     void setCategory(Category newCategory);
     void setDate(const std::string &newDate);
 
+    static bool isValidDate(const std::string &date);
     std::string getYearMonthKey() const; // ГГГГ.ММ
     std::string getDateSortKey() const;  // ГГГГММДД
 };
