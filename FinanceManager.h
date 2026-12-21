@@ -24,8 +24,10 @@ private:
 
     static std::string sanitizeText(std::string s);
     static std::string toLowerUtf8(const std::string &str);
+    static size_t utf8CharCount(const std::string &str);
+    static std::string padUtf8(const std::string &str, size_t targetWidth);
     static int readInt(const std::string &prompt);
-    static double readDouble(const std::string &prompt);
+    static double readDouble(const std::string &prompt, bool allowZero = false);
     static std::string readLine(const std::string &prompt);
     static Category chooseCategory();
     static void printMenu();
